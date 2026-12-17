@@ -1,72 +1,154 @@
-//go:build darwin && purego
+//go:build darwin && !cgo_o
 
 package screenshot
 
 import (
-	"image"
+	"errors"
+	"image/color"
+	"io/fs"
+	"runtime"
+	"strings"
 	"testing"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 )
 
-func TestIntersectRect(t *testing.T) {
-	tests := []struct {
-		name string
-		a, b cgRect
-		want cgRect
-		ok   bool
+func TestNSError(t *testing.T) {
+	if err := loadFrameworks(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
+	defer pool.Send(selDrain)
+
+	const domain = "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
+	for _, tt := range []struct {
+		domain string
+		code   int
+		denied bool
 	}{
-		{"overlap", cgRect{0, 0, 100, 100}, cgRect{50, 25, 100, 100}, cgRect{50, 25, 50, 75}, true},
-		{"contained", cgRect{0, 0, 100, 100}, cgRect{10, 10, 20, 20}, cgRect{10, 10, 20, 20}, true},
-		{"negative origin", cgRect{-1920, 0, 1920, 1080}, cgRect{-100, 0, 200, 50}, cgRect{-100, 0, 100, 50}, true},
-		{"touching edge", cgRect{0, 0, 100, 100}, cgRect{100, 0, 50, 50}, cgRect{}, false},
-		{"disjoint", cgRect{0, 0, 10, 10}, cgRect{20, 20, 10, 10}, cgRect{}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := intersectRect(tt.a, tt.b)
-			if got != tt.want || ok != tt.ok {
-				t.Errorf("intersectRect(%v, %v) = %v, %v; want %v, %v", tt.a, tt.b, got, ok, tt.want, tt.ok)
-			}
-		})
-	}
-}
-
-func TestCGCoordinateOfDisplay(t *testing.T) {
-	main := cgRect{0, 0, 1440, 900}
-	if got, want := cgCoordinateOfDisplay(main, main), main; got != want {
-		t.Errorf("main display: got %v, want %v", got, want)
-	}
-	// Secondary display above the main one: y = -1080 in top-left coordinates.
-	above := cgRect{0, -1080, 1920, 1080}
-	if got, want := cgCoordinateOfDisplay(above, main), (cgRect{0, 900, 1920, 1080}); got != want {
-		t.Errorf("display above: got %v, want %v", got, want)
-	}
-}
-
-func TestRoundUpEven(t *testing.T) {
-	for in, want := range map[int]int{0: 0, 1: 2, 2: 2, 1079: 1080} {
-		if got := roundUpEven(in); got != want {
-			t.Errorf("roundUpEven(%d) = %d, want %d", in, got, want)
+		{domain, -3801, true},
+		{domain, -3802, false},
+		{"TestDomain", -3801, false},
+	} {
+		d := objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("stringWithUTF8String:"), tt.domain)
+		nsErr := objc.ID(objc.GetClass("NSError")).Send(objc.RegisterName("errorWithDomain:code:userInfo:"), d, tt.code, objc.ID(0))
+		err := nsError("prefix", nsErr)
+		if !strings.HasPrefix(err.Error(), "prefix: ") || errors.Is(err, fs.ErrPermission) != tt.denied {
+			t.Errorf("nsError(%s, %d) = %v, want denied = %v", tt.domain, tt.code, err, tt.denied)
 		}
 	}
 }
 
-func TestArgbToRGBA(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 2, 1))
-	copy(img.Pix, []byte{0, 1, 2, 3, 9, 4, 5, 6})
-	argbToRGBA(img)
-	want := []byte{1, 2, 3, 255, 4, 5, 6, 255}
-	if string(img.Pix) != string(want) {
-		t.Errorf("got %v, want %v", img.Pix, want)
+func TestWaitForCapture(t *testing.T) {
+	retained := 0
+	retain := func(v uintptr) uintptr { retained++; return v }
+	got, err := waitForCapture("capture", retain, func(block objc.Block) {
+		block.Invoke(uintptr(42), objc.ID(0))
+	}, captureTimeout)
+	if err != nil || got != 42 || retained != 1 {
+		t.Fatalf("synchronous reply: got %d, %v, retained %d", got, err, retained)
+	}
+	got, err = waitForCapture("capture", retain, func(block objc.Block) {
+		block.Invoke(uintptr(0), objc.ID(0))
+	}, captureTimeout)
+	if err == nil || got != 0 || retained != 1 {
+		t.Fatalf("nil image: got %d, %v, retained %d", got, err, retained)
+	}
+
+	var late objc.Block
+	got, err = waitForCapture("capture", retain, func(block objc.Block) {
+		late = block.Copy() // The framework keeps its own reference until completion.
+	}, 0)
+	defer late.Release()
+	if err == nil || !strings.Contains(err.Error(), "timed out") || got != 0 {
+		t.Fatalf("missing reply: got %d, %v", got, err)
+	}
+	late.Invoke(uintptr(43), objc.ID(0))
+	if retained != 1 {
+		t.Error("retained an image after timeout")
 	}
 }
 
-func TestDisplayFuncs(t *testing.T) {
-	n := NumActiveDisplays()
-	if n == 0 {
-		t.Skip("no active display")
+func TestActiveDisplayList(t *testing.T) {
+	if err := loadFrameworks(); err != nil {
+		t.Fatal(err)
 	}
-	b := GetDisplayBounds(0)
-	if b.Min != (image.Point{}) || b.Dx() <= 0 || b.Dy() <= 0 {
-		t.Errorf("unexpected main display bounds %v", b)
+	old := cgGetActiveDisplayList
+	defer func() { cgGetActiveDisplayList = old }()
+	cgGetActiveDisplayList = func(maxDisplays uint32, ids, count *uint32) int32 {
+		*count = min(maxDisplays, 9)
+		return 0
+	}
+	ids, err := activeDisplayList()
+	if err != nil || len(ids) != 9 {
+		t.Fatalf("expanded list: got %d displays, %v", len(ids), err)
+	}
+	cgGetActiveDisplayList = func(uint32, *uint32, *uint32) int32 { return 1000 }
+	if NumActiveDisplays() != 0 || !GetDisplayBounds(0).Empty() {
+		t.Fatal("display query should return empty results on failure")
+	}
+	if _, err := Capture(0, 0, 1, 1); err == nil || !strings.Contains(err.Error(), "1000") {
+		t.Fatalf("display query failure returned %v", err)
+	}
+}
+
+func TestCaptureSyntheticPixels(t *testing.T) {
+	if err := loadFrameworks(); err != nil {
+		t.Fatal(err)
+	}
+	// Build a real CGImage with a red top-right pixel and a blue bottom-right
+	// pixel. Only the display and its source image are simulated.
+	var setFill func(uintptr, float64, float64, float64, float64)
+	var fillRect func(uintptr, cgRect)
+	var createImage func(uintptr) uintptr
+	purego.RegisterLibFunc(&setFill, purego.RTLD_DEFAULT, "CGContextSetRGBFillColor")
+	purego.RegisterLibFunc(&fillRect, purego.RTLD_DEFAULT, "CGContextFillRect")
+	purego.RegisterLibFunc(&createImage, purego.RTLD_DEFAULT, "CGBitmapContextCreateImage")
+	space := cgColorSpaceCreateWithName(kCGColorSpaceSRGB)
+	if space == 0 {
+		t.Fatal("cannot create sRGB colorspace")
+	}
+	defer cgColorSpaceRelease(space)
+	ctx := cgBitmapContextCreate(nil, 2, 2, 8, 8, space, kCGImageAlphaNoneSkipLast)
+	if ctx == 0 {
+		t.Fatal("cannot create synthetic bitmap")
+	}
+	defer cgContextRelease(ctx)
+	setFill(ctx, 1, 0, 0, 1)
+	fillRect(ctx, cgRect{1, 1, 1, 1})
+	setFill(ctx, 0, 0, 1, 1)
+	fillRect(ctx, cgRect{1, 0, 1, 1})
+
+	list, bounds := cgGetActiveDisplayList, cgDisplayBounds
+	useKit, capture := useScreenCaptureKit, cgDisplayCreateImageForRect
+	defer func() {
+		cgGetActiveDisplayList, cgDisplayBounds = list, bounds
+		useScreenCaptureKit, cgDisplayCreateImageForRect = useKit, capture
+	}()
+	cgGetActiveDisplayList = func(_ uint32, ids, count *uint32) int32 {
+		*ids, *count = 7, 1
+		return 0
+	}
+	cgDisplayBounds = func(uint32) cgRect { return cgRect{-2, -2, 2, 2} }
+	useScreenCaptureKit = false
+	cgDisplayCreateImageForRect = func(id uint32, r cgRect) uintptr {
+		if id != 7 || r != (cgRect{0, 0, 2, 2}) {
+			t.Fatalf("unexpected source: display %d, %v", id, r)
+		}
+		return createImage(ctx)
+	}
+	img, err := Capture(-1, -2, 2, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	black := color.RGBA{A: 255}
+	want := []color.RGBA{{R: 255, A: 255}, black, {B: 255, A: 255}, black, black, black}
+	for i, pixel := range want {
+		if got := img.RGBAAt(i%2, i/2); got != pixel {
+			t.Errorf("pixel %d: got %v, want %v", i, got, pixel)
+		}
 	}
 }

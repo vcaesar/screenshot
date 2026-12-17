@@ -8,7 +8,7 @@ import (
 )
 
 // ErrUnsupported is returned when the platform or architecture used to compile the program
-// does not support screenshot, e.g. if you're compiling without CGO on Darwin
+// does not support screenshot, e.g. if you're compiling with the cgo_o tag but without CGO on Darwin
 var ErrUnsupported = errors.New("screenshot does not support your platform")
 
 // CaptureDisplay captures whole region of displayIndex'th display, starts at 0 for primary display.

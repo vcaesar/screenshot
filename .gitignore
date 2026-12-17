@@ -3,6 +3,10 @@
 .vscode
 .idea
 
+.codg
+.v0
+test0
+
 robot_test.png
 # Examples
 test/test.png

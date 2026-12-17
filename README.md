@@ -10,7 +10,7 @@ screenshot
 * Go library to capture desktop screen.
 * Multiple display supported.
 * Supported GOOS: windows, darwin, linux, freebsd, openbsd, and netbsd.
-* `cgo` free except for GOOS=darwin (build with `-tags purego` to avoid `cgo` on darwin too).
+* `cgo` free on every GOOS; darwin uses [purego](https://github.com/ebitengine/purego). Build with `-tags cgo_o` to use the legacy cgo darwin implementation.
 
 install
 =======
